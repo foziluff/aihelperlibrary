@@ -5,8 +5,6 @@ namespace Foziluff\AiHelper\Tests;
 use Foziluff\AiHelper\Exceptions\AiHelperException;
 use Foziluff\AiHelper\Facades\AiHelper;
 use Foziluff\AiHelper\Services\AiHelperService;
-use Foziluff\AiHelper\Support\Tool;
-use Foziluff\AiHelper\Testing\FakeAnswer;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 
@@ -19,23 +17,30 @@ class SecurityTest extends TestCase
     public function test_the_log_holds_no_token_message_answer_or_user(): void
     {
         Http::fake([self::CHAT => Http::sequence([
-            FakeAnswer::error('failed', 502, true),
-            FakeAnswer::call('lookup', ['phone' => '901234567'], text: self::ANSWER),
-            FakeAnswer::text(self::ANSWER),
-            FakeAnswer::error('busy', 429, true),
+            self::error('failed', 502, true),
+            self::events(['type' => 'text', 'text' => self::ANSWER], ['type' => 'tool_calls', 'calls' => [['id' => 'call_1_1', 'name' => 'lookup', 'args' => ['phone' => '901234567']]]]),
+            self::text(self::ANSWER),
+            self::error('busy', 429, true),
+            self::error('invalid', 422),
+            self::error('busy', 429, true),
         ])]);
         $user = ['id' => 'client-77', 'name' => 'Ali Valiev'];
-        $tool = Tool::make('lookup', 'L.')->string('phone', 'P.', 20)->using(fn () => ['passport' => 'AB1234567']);
+        $tool = ['name' => 'lookup', 'description' => 'L.', 'parameters' => ['phone' => ['type' => 'string', 'description' => 'P.', 'max' => 20]]];
 
         $answer = AiHelper::ask(self::MESSAGE, $user, ['sender' => 'Ali Valiev Shop'], [$tool]);
-        try {
-            AiHelper::ask(self::MESSAGE, $user, conversation: $answer->conversation);
-        } catch (AiHelperException) {
+        AiHelper::reply($answer, ['lookup' => ['passport' => 'AB1234567']]);
+        foreach ([true, false] as $wait) {
+            try {
+                AiHelper::ask(self::MESSAGE, $user, conversation: $answer->conversation, wait: $wait);
+            } catch (AiHelperException) {
+            }
         }
 
         $log = $this->logged();
         $this->assertStringContainsString('AIHelper', $log);
         $this->assertStringContainsString($answer->conversation, $log);
+        $this->assertStringContainsString('busy, waiting', $log);
+        $this->assertStringContainsString('failed, retrying', $log);
         foreach ([self::TOKEN, 'Bearer', 'Скидка', '901234567', 'Ali', 'Valiev', 'client-77', 'secret answer', 'AB1234567'] as $secret) {
             $this->assertStringNotContainsString($secret, $log);
         }
@@ -43,7 +48,7 @@ class SecurityTest extends TestCase
 
     public function test_the_token_goes_in_the_header_only(): void
     {
-        Http::fake([self::CHAT => FakeAnswer::text('ok')]);
+        Http::fake([self::CHAT => self::text('ok')]);
 
         AiHelper::ask('Hi', 'u1');
 
@@ -54,17 +59,19 @@ class SecurityTest extends TestCase
 
     public function test_a_dump_of_the_service_shows_no_token(): void
     {
-        $service = $this->app?->make(AiHelperService::class);
+        foreach ([$this->app?->make(AiHelperService::class), AiHelper::withToken('aih_second_secret_token')] as $service) {
+            ob_start();
+            var_dump($service);
+            $dump = print_r($service, true).ob_get_clean();
 
-        $this->assertStringNotContainsString(self::TOKEN, print_r($service, true));
-        ob_start();
-        var_dump($service);
-        $this->assertStringNotContainsString(self::TOKEN, (string) ob_get_clean());
+            $this->assertStringNotContainsString('aih_', $dump);
+            $this->assertStringContainsString('ai.example.test', $dump);
+        }
     }
 
     public function test_an_exception_message_holds_nothing_of_the_request(): void
     {
-        Http::fake([self::CHAT => FakeAnswer::error('invalid', 422)]);
+        Http::fake([self::CHAT => self::error('invalid', 422)]);
 
         try {
             AiHelper::ask(self::MESSAGE, 'u1');

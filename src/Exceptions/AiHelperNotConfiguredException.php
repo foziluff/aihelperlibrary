@@ -2,8 +2,8 @@
 
 namespace Foziluff\AiHelper\Exceptions;
 
-/** AIHELPER_TOKEN is not set, or AIHELPER_URL is not https (http only for this machine). No request is sent. */
+/** The token is not set (AIHELPER_TOKEN, withToken()), or the URL is not https (http only for this machine). No request is sent. */
 class AiHelperNotConfiguredException extends AiHelperException
 {
-    protected const string MESSAGE = 'AIHelper is not configured: set AIHELPER_TOKEN and an https AIHELPER_URL.';
+    protected const string MESSAGE = 'AIHelper is not configured: no token, or the URL is not https.';
 }

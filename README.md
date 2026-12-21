@@ -6,18 +6,17 @@ Ask [AIHelper](https://aihelper.anzob.com) in one line: the answer comes whole, 
 $answer = AiHelper::ask('How many apartments were sold this quarter?', user: $user->id);
 ```
 
+The prompt, the model and the limits live in AIHelper, in a project; the project's token picks them. This library knows no prompt: one client for any project and any prompt.
+
 ## Features
 
 - **One line**: `AiHelper::ask($message, $user)` returns the text and the function calls. A new conversation is started for you; pass one to go on.
-- **Function calls in one line**: `$answer->onlyCall('verdict')` is the verdict, or null when the model answered anything else.
-- **Functions your way**: a builder with AIHelper's types (`integer`, `number`, `string`, `enum`, `date`, `boolean`), or a declaration as is from an array or a JSON file (`verdict-tool.json`). Mistakes throw at once, not as a 422 later.
-- **Runs the functions for you**: give a function a handler, and the library runs it, sends the result and returns the model's next answer. Or reply yourself with `AiHelper::reply()`.
-- **Retries that never ask twice**: a failed model or an outage is retried with a backoff; a limit or an overload is waited out with `wait: true` (queues, cron). A question is never asked again once its answer may have been kept, and function results are never sent twice.
-- **Streaming**: `onText` gets each piece of the text as it comes.
+- **Your functions**: declarations as AIHelper takes them, as arrays or JSON files. `$answer->onlyCall('verdict')` takes a single call in one line, `AiHelper::reply()` sends the results back.
+- **Several projects in one app**: `AiHelper::withToken($token)` asks another project with its own prompt.
+- **Retries that never ask twice**: a failed model or an outage is retried with a backoff; a limit or an overload is waited out with `wait: true` (queues, cron). A timeout is not retried, and function results are never sent twice.
 - **Clear errors**: every reason has its own exception class, with `retryable()`. No translations: your project writes its own texts.
-- **Secure**: the token goes in the header only, never over plain http to another machine, and is never followed through a redirect. The log never holds the token, the message, the answer or the user.
-- **Zero config**: two lines in `.env`. Works with `config:cache` and Octane (one stateless service).
-- **Testable**: `Http::fake()` with ready AIHelper answers (`FakeAnswer`).
+- **Secure**: the token goes in the header only, never over plain http to another machine, and never through a redirect. The log never holds the token, the message, the answer or the user.
+- **Zero config**: one line in `.env`. Works with `config:cache` and Octane.
 
 ## Requirements
 
@@ -30,14 +29,6 @@ $answer = AiHelper::ask('How many apartments were sold this quarter?', user: $us
 composer require foziluff/aihelperlibrary
 ```
 
-Until the package is on Packagist, add the repository to your `composer.json` first:
-
-```json
-"repositories": [
-    {"type": "vcs", "url": "https://github.com/foziluff/aihelperlibrary"}
-]
-```
-
 ## Configuration
 
 Add the project's token to `.env`:
@@ -46,13 +37,11 @@ Add the project's token to `.env`:
 AIHELPER_TOKEN=aih_xxxxxxxxxxxxxxxx
 ```
 
-That's it. The token picks the project in AIHelper, with its prompt, model and limits. Another installation of AIHelper:
+That's it. Another installation of AIHelper (`https://` only; plain `http://` only to this machine, as `http://127.0.0.1:8011` in local development):
 
 ```env
 AIHELPER_URL=https://ai.example.com
 ```
-
-The URL must be `https://`; plain `http://` is accepted for this machine only (`http://127.0.0.1:8011` in local development).
 
 ## Usage
 
@@ -68,8 +57,8 @@ $answer->text;          // "37 apartments, 2.4 M$."
 $answer->conversation;  // the UUID of the conversation
 ```
 
-- `user` is the asking user: an internal id (`42`, `client-42`), or an array with `id` and any fields your prompt uses (`{{user.name}}`). Never an email or a phone: the id is kept in AIHelper's journal.
-- `context` holds values of the prompt (`{{context.page}}`): up to 20 fields of up to 50 000 characters.
+- `user` is the asking user: an internal id (`42`, `client-42`), or an array with `id` and any fields your prompt uses (`{{user.name}}`). Never an email or a phone: AIHelper keeps the id in its journal. Its limits count per user.
+- `context` holds values of the prompt (`{{context.page}}`): up to 20 fields of up to 50 000 characters. The text to answer goes in the message, never in `context`.
 - `labels` holds labels of your interface in the user's language (`{{label.all.settings}}`).
 
 ### Go on with a conversation
@@ -81,106 +70,87 @@ $first = AiHelper::ask('Sales this month?', user: $user->id);
 $next = AiHelper::ask('And last month?', user: $user->id, conversation: $first->conversation);
 ```
 
-### Declare functions
+### Functions
+
+Declare your functions as AIHelper takes them: an array, or the path to a JSON file of one. Parameter types are `integer` and `number` (with `min` and `max`), `string` (with `max`), `enum` (with `values`), `date` (`YYYY-MM-DD`) and `boolean`; `required: true` makes one required.
 
 ```php
-use Foziluff\AiHelper\Support\Tool;
+$report = [
+    'name' => 'sales_report',
+    'description' => 'Apartments sold and revenue over the last months.',
+    'parameters' => [
+        'period' => ['type' => 'enum', 'values' => ['3', '6', '12'], 'required' => true, 'description' => 'Months back.'],
+        'building_id' => ['type' => 'integer', 'min' => 1, 'max' => 999999, 'description' => 'One building.'],
+    ],
+];
 
-$report = Tool::make('sales_report', 'Apartments sold and revenue over the last months.')
-    ->enum('period', 'Months back.', ['3', '6', '12'], required: true)
-    ->integer('building_id', 'One building.', 1, 999_999)
-    ->number('min_share', 'Smallest share of payment.', 0, 1)
-    ->string('note', 'A note.', max: 200)
-    ->date('from', 'First day.')
-    ->boolean('paid', 'Fully paid only.');
-
-$answer = AiHelper::ask('Sales over the quarter?', user: $user->id, tools: [$report]);
+$answer = AiHelper::ask('Sales over the quarter?', user: $user->id, tools: [$report, resource_path('ai/debts.json')]);
 
 if ($call = $answer->call('sales_report')) {
-    $call->arg('period');       // "3": checked by AIHelper against the declaration
+    $call->arg('period');       // "3": already checked by AIHelper against the declaration
     $call->arg('building_id');  // null: a missing optional argument
 }
 ```
 
-Enum values may be a backed enum: `->enum('status', 'Status.', OrderStatus::class)`.
-
-A declaration as is, from a JSON file or an array:
+Send the results, and get the model's next answer:
 
 ```php
-Tool::fromFile(resource_path('aihelper/verdict-tool.json'));
-Tool::fromArray(['name' => 'now', 'description' => 'The current time.']);
+$answer = AiHelper::reply($answer, [
+    'sales_report' => $sales->report($user, $call->arg('period')),
+]);
+
+$answer->text; // "37 apartments over the quarter."
 ```
 
-A tool is immutable: keep it in a static or a constant and reuse it.
+Results go by function name when the answer has one call of it, or by call id (`$call->id`). Any JSON value is a result; `['error' => 'Not open to this user.']` tells the model why there is none. Exactly one result per call is needed.
 
-### Send function results
+### Example: a chat assistant with functions
 
 ```php
-$answer = AiHelper::ask('Sales over the quarter?', user: $user->id, tools: [$report]);
+$tools = [resource_path('ai/sales_report.json'), resource_path('ai/debts.json')];
 
-if ($answer->hasCalls()) {
-    $call = $answer->call('sales_report');
-    $answer = AiHelper::reply($answer, [
-        $call->id => $sales->report($user, $call->arg('period')),
-    ]);
+$answer = AiHelper::ask($request->question, user: $user->id, tools: $tools, conversation: $request->conversation);
+
+while ($answer->hasCalls()) {
+    $results = [];
+    foreach ($answer->calls as $call) {
+        $results[$call->id] = match ($call->name) {
+            'sales_report' => $sales->report($user, $call->arg('period')),
+            'debts' => $user->can('view-debts') ? $debts->of($call->arg('client_id')) : ['error' => 'Not open to this user.'],
+            default => ['error' => 'No such function.'],
+        };
+    }
+    $answer = AiHelper::reply($answer, $results);
 }
 
-echo $answer->text; // "37 apartments over the quarter."
+return ['text' => $answer->text, 'conversation' => $answer->conversation];
 ```
 
-Results go by call id, or by function name when the answer has one call of it (`['sales_report' => $data]`). Any JSON value is a result; `['error' => 'Not open to this user.']` tells the model why there is none. Exactly one result per call is needed.
+AIHelper lets the model call functions in 5 turns at most, so the loop ends.
 
-### Let the library run the functions
+### Example: classify or extract in one call
+
+The project's prompt tells the model to answer with one call; the call's arguments are the result:
 
 ```php
-use Foziluff\AiHelper\Exceptions\ToolRefusedException;
+$ticket = AiHelper::ask($email->body, user: "mail-{$email->id}", tools: [[
+    'name' => 'classify',
+    'description' => 'The category of the support email and the order number in it.',
+    'parameters' => [
+        'category' => ['type' => 'enum', 'values' => ['delivery', 'refund', 'other'], 'required' => true, 'description' => 'The topic.'],
+        'order' => ['type' => 'integer', 'min' => 1, 'max' => 99999999, 'description' => 'The order number, if any.'],
+    ],
+]])->onlyCall('classify');
 
-$report = Tool::make('sales_report', 'Apartments sold over the last months.')
-    ->enum('period', 'Months back.', ['3', '6', '12'], required: true)
-    ->using(function (array $args) use ($user, $sales) {
-        if (! $user->can('view-sales')) {
-            throw new ToolRefusedException('Not open to this user.'); // the model gets this text
-        }
-
-        return $sales->report($user, $args['period']);
-    });
-
-$answer = AiHelper::ask('Sales over the quarter?', user: $user->id, tools: [$report]);
-$answer->text; // the final answer: the calls were run and answered here
+$ticket?->arg('category'); // "refund"; null when the model answered anything else
 ```
 
-A handler gets the arguments and the `AiToolCall`. Any other exception it throws is reported (`report()`), and the model gets a neutral refusal. Calls of functions without a handler come back in `$answer->calls` as usual.
+### Example: SMS campaign moderation (`verdict`)
 
-### Stream the text
-
-```php
-return response()->stream(function () use ($question, $user) {
-    AiHelper::ask($question, user: $user->id, onText: function (string $piece) {
-        echo $piece;
-        ob_flush();
-        flush();
-    });
-});
-```
-
-### In queues and cron jobs
-
-On a page it is better to show the error at once. In the background, wait out the limits and overloads (up to 3 minutes):
-
-```php
-AiHelper::ask($text, user: $id, tools: [$verdict], wait: true);
-```
-
-A check usually takes seconds, but one request may take up to 200 (AIHelper stops asking the model after 150), and with every wait and retry a call may last about 20 minutes at worst. Give the job a `$timeout` to match, or ask without `wait` and `release()` the job on a retryable failure (see Error Handling).
-
-### SMS campaign moderation (`verdict`)
-
-The model of the SMS Rason moderation project answers only with one call of `verdict`. Put [`verdict-tool.json`](https://github.com/foziluff/aihelperlibrary/blob/main/tests/fixtures/verdict-tool.json) into `resource_path('aihelper/verdict-tool.json')` and check each campaign in the background, with a new conversation every time (the default):
+The model of the moderation project answers only with one call of `verdict` (`verdict-tool.json` from the project's docs, put in `resource_path('ai/verdict-tool.json')`). Check each campaign in the background, with a new conversation every time (the default):
 
 ```php
 use Foziluff\AiHelper\Exceptions\AiHelperException;
-use Foziluff\AiHelper\Facades\AiHelper;
-use Foziluff\AiHelper\Support\Tool;
 
 try {
     $verdict = AiHelper::ask($campaign->text,
@@ -190,7 +160,7 @@ try {
             'recipients' => $campaign->recipients_count,
             'scheduled_at' => $campaign->scheduled_at?->toIso8601String(),
         ],
-        tools: [Tool::fromFile(resource_path('aihelper/verdict-tool.json'))],
+        tools: [resource_path('ai/verdict-tool.json')],
         wait: true,
     )->onlyCall('verdict');
 } catch (AiHelperException $e) {
@@ -203,16 +173,34 @@ if ($verdict === null) {
     $verdict->arg('decision');       // approve | review | reject
     $verdict->arg('risk');           // low | medium | high
     $verdict->arg('category');       // ok, fraud_phishing, gambling, …
-    $verdict->arg('language');       // the language of the text, in Russian
-    $verdict->arg('translation');    // a Russian translation, or null
-    $verdict->arg('reason');         // for the administrator, in Russian
+    $verdict->arg('reason');         // for the administrator
     $verdict->arg('client_message'); // for reject: the reason for the client, or null
 }
 ```
 
-- The campaign text goes in the message only, never in `context`: `context` is a part of the prompt.
-- The verdict is the end of the check: no results are sent back.
-- Treat anything else as manual review: a null verdict, an exception, a value you do not know. Approve automatically only `approve` with `risk = low` and `category = ok`, and only when your settings allow it.
+The verdict is the end of the check: no results are sent back.
+
+### Several projects in one app
+
+Each AIHelper project has its own token, prompt and limits. The default one comes from `AIHELPER_TOKEN`; ask another with its token:
+
+```php
+// .env: AIHELPER_CHAT_TOKEN=aih_…   config/services.php: 'aihelper_chat' => ['token' => env('AIHELPER_CHAT_TOKEN')]
+$chat = AiHelper::withToken(config('services.aihelper_chat.token'));
+
+$answer = $chat->ask($question, user: $user->id, tools: $tools);
+$answer = $chat->reply($answer, $results); // the same project: reply with the same client
+```
+
+### In queues and cron jobs
+
+On a page it is better to show the error at once. In the background, wait out the limits and overloads (up to 3 minutes):
+
+```php
+AiHelper::ask($text, user: $id, tools: $tools, wait: true);
+```
+
+A question usually takes seconds, but one request may take up to 200 (AIHelper stops asking the model after 150), and with every wait and retry a call may last about 20 minutes at worst. Give the job a `$timeout` to match, or ask without `wait` and `release()` the job on a retryable failure (see Error Handling).
 
 ### Without the facade
 
@@ -234,26 +222,13 @@ if (AiHelper::configured()) {
 AiHelper::host(); // "aihelper.anzob.com": safe to show in an admin panel (the token is never exposed)
 ```
 
-## Validation
-
-```php
-use Foziluff\AiHelper\Rules\AiMessage;
-
-public function rules(): array
-{
-    return [
-        'question' => ['required', 'string', new AiMessage], // 1-4000 characters, not blank
-    ];
-}
-```
-
 ## Error Handling
 
 Every error extends `Foziluff\AiHelper\Exceptions\AiHelperException`. The exception **class** tells the reason; the user-facing text is yours, in your project's language. `getMessage()` is a short English text for logs. `retryable()` tells whether asking again later may pass.
 
 | Exception | When | Retryable |
 |---|---|---|
-| `AiHelperNotConfiguredException` | `AIHELPER_TOKEN` is not set, or `AIHELPER_URL` is not https | no |
+| `AiHelperNotConfiguredException` | the token is not set, or the URL is not https | no |
 | `AiHelperTokenRejectedException` | the token is wrong or revoked (401) | no |
 | `AiHelperProjectDisabledException` | the project is disabled in AIHelper (403) | no |
 | `AiHelperInvalidRequestException` | the request is invalid (422), the message is empty or over 4000 characters; fields in `$e->errors` | no |
@@ -271,14 +246,14 @@ Every error extends `Foziluff\AiHelper\Exceptions\AiHelperException`. The except
 | `AiHelperFailedException` | the model failed (502 `failed`) | yes |
 | `AiHelperUnavailableException` | AIHelper is unreachable, timed out, broke off or answered something undocumented | yes |
 
-Mistakes in your code (a user id that is an email, a conversation that is not a UUID, a wrong tool declaration) throw `InvalidArgumentException`.
+Mistakes in your code (a user id that is an email, a conversation that is not a UUID, a tool file that cannot be read) throw `InvalidArgumentException`.
 
 What the library retries by itself:
 
 - `failed`, a 5xx without a code (nginx, a deploy) and a connection that never opened: 3 attempts, 2 and 5 seconds apart.
-- `busy`, `rate_limited`, `in_progress`: only with `wait: true`, 10, 20, 30, 60 and 60 seconds.
+- `busy`, `rate_limited`, `in_progress`: only with `wait: true`, after 10, 20, 30, 60 and 60 seconds.
 - A timeout is not retried: the question may already be answered and kept.
-- An answer that broke off is asked again only for a question whose text nobody has seen yet; function results are never sent twice.
+- An answer that broke off is asked again for a question (AIHelper keeps only answered ones); function results are never sent twice.
 
 The simple way: catch everything at once.
 
@@ -297,7 +272,7 @@ In a queue job:
 
 ```php
 try {
-    $verdict = AiHelper::ask($text, user: $id, tools: [$tool], wait: true)->onlyCall('verdict');
+    $verdict = AiHelper::ask($text, user: $id, tools: $tools)->onlyCall('verdict');
 } catch (AiHelperException $e) {
     if ($e->retryable() && $this->attempts() < 3) {
         $this->release(300);
@@ -319,23 +294,16 @@ use Foziluff\AiHelper\Exceptions;
 })
 ```
 
-The `AiMessage` rule has an English message by default, like Laravel's own rules. To translate it, add the English text as a key to your project's `lang/<locale>.json`:
-
-```json
-{
-    "The :attribute must be 1-4000 characters.": "Поле :attribute: от 1 до 4000 символов."
-}
-```
-
 ## Testing
 
-The package uses Laravel's HTTP client, so `Http::fake()` is all you need in tests. `FakeAnswer` builds AIHelper's answers:
+The package uses Laravel's HTTP client, so `Http::fake()` is all you need in tests. AIHelper answers with one JSON event per line:
 
 ```php
-use Foziluff\AiHelper\Testing\FakeAnswer;
-
 Http::fake([
-    '*/api/v1/chat' => FakeAnswer::call('verdict', ['decision' => 'approve', 'risk' => 'low', 'category' => 'ok']),
+    '*/api/v1/chat' => Http::response(json_encode([
+        'type' => 'tool_calls',
+        'calls' => [['id' => 'call_1_1', 'name' => 'verdict', 'args' => ['decision' => 'approve', 'risk' => 'low', 'category' => 'ok']]],
+    ])."\n"),
 ]);
 
 $verdict = AiHelper::ask('20% off until Sunday!', user: 'client-1', tools: [$tool])->onlyCall('verdict');
@@ -344,12 +312,12 @@ $this->assertSame('approve', $verdict->arg('decision'));
 Http::assertSent(fn ($request) => $request['message'] === '20% off until Sunday!');
 ```
 
+Other answers:
+
 ```php
-FakeAnswer::text('Sold ', '37 apartments.');            // a text answer, in pieces
-FakeAnswer::calls([['id' => 'call_1_1', 'name' => 'a'], ['id' => 'call_1_2', 'name' => 'b']]);
-FakeAnswer::error('busy', 429, retryable: true);         // an error before the answer
-FakeAnswer::brokenOff('failed', retryable: true);        // an answer that broke off
-Http::sequence([FakeAnswer::call('report'), FakeAnswer::text('Done.')]); // a function, then the answer
+Http::response('{"type":"text","text":"Hello"}'."\n".'{"type":"done"}'."\n");                // a text answer
+Http::response(['code' => 'busy', 'message' => '…', 'retryable' => true], 429);                   // an error before the answer
+Http::response('{"type":"error","code":"failed","message":"…","retryable":true}'."\n");          // an answer that broke off
 ```
 
 Use `Sleep::fake()` to skip the pauses between retries.

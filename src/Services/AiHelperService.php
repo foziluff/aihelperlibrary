@@ -2,7 +2,6 @@
 
 namespace Foziluff\AiHelper\Services;
 
-use Closure;
 use Foziluff\AiHelper\Exceptions\AiHelperBusyException;
 use Foziluff\AiHelper\Exceptions\AiHelperDailyLimitException;
 use Foziluff\AiHelper\Exceptions\AiHelperException;
@@ -21,35 +20,29 @@ use Foziluff\AiHelper\Exceptions\AiHelperRequestTooLargeException;
 use Foziluff\AiHelper\Exceptions\AiHelperTokenRejectedException;
 use Foziluff\AiHelper\Exceptions\AiHelperToolResultsMismatchException;
 use Foziluff\AiHelper\Exceptions\AiHelperUnavailableException;
-use Foziluff\AiHelper\Exceptions\ToolRefusedException;
 use Foziluff\AiHelper\Support\AiAnswer;
 use Foziluff\AiHelper\Support\AiToolCall;
-use Foziluff\AiHelper\Support\Limits;
-use Foziluff\AiHelper\Support\TextCallback;
-use Foziluff\AiHelper\Support\Tool;
-use Generator;
 use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
-use Illuminate\Http\Client\Response;
-use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use JsonException;
 use Symfony\Component\HttpFoundation\Response as Status;
-use Throwable;
 
 /**
- * AIHelper: `POST /api/v1/chat` by the project's token, the answer read as NDJSON (`text` pieces, then
- * `done`, `tool_calls` or `error`). AIHelper keeps the conversation by its UUID; functions are declared
- * in the request and run here, their results go back as `tool_results`.
+ * AIHelper: `POST /api/v1/chat` by a project's token, the answer read as NDJSON (`text` pieces, then
+ * `done`, `tool_calls` or `error`). The token picks the project, and with it the prompt, the model and
+ * the limits: this client knows no prompt. AIHelper keeps the conversation by its UUID; functions are
+ * declared by you in the request, the model's calls come back to you, their results go back in reply().
  *
- * Retries: an answer that never started (a limit, an overload, a failure of the model, AIHelper down) is
- * asked again, since AIHelper neither keeps nor counts what it did not answer. A broken answer is asked
- * again only for a question whose text has not been shown yet: function results are taken once.
- * The log never holds the token, the message, the answer or the user.
+ * Retries never ask twice: an answer that never started is asked again (AIHelper neither keeps nor
+ * counts what it did not answer), a broken answer only for a question (its history is kept on success
+ * only), function results never (AIHelper takes them once). The log never holds the token, the message,
+ * the answer or the user.
  */
 readonly class AiHelperService
 {
@@ -64,18 +57,20 @@ readonly class AiHelperService
     /** Seconds of each wait for a limit, an overload or the user's previous answer (with `wait`): 3 minutes in all. */
     private const array WAITS = [10, 20, 30, 60, 60];
 
-    /** Requests of one ask() or reply() at most: AIHelper lets the model call functions in 5 turns, the 6th answers. */
-    private const int MAX_TURNS = 6;
-
     /** Seconds to connect, and for the whole answer: AIHelper stops asking the model after 150 seconds. */
     private const int CONNECT_TIMEOUT = 10;
 
     private const int TIMEOUT = 200;
 
-    /** Bytes read from a stream at a time, and of one event at most. */
-    private const int CHUNK = 8_192;
+    /** Bounds AIHelper holds a question to (ChatRequest), checked here where a mistake would cost a request. */
+    private const int MAX_MESSAGE = 4_000;
 
-    private const int MAX_EVENT = 4_194_304;
+    private const int MAX_BODY = 1_048_576;
+
+    private const int MAX_CALLS = 8;
+
+    /** The end user's id: an internal id, never an email or a phone (AIHelper keeps it in its journal). */
+    private const string USER_ID = '/^[A-Za-z0-9._:\-]{1,64}$/D';
 
     /** Guzzle 7 also calls these a connection failure, though the request was sent. */
     private const string SENT_FAILURES = '/Operation timed out|Empty reply from server/i';
@@ -91,9 +86,6 @@ readonly class AiHelperService
 
     private const string EVENT_ERROR = 'error';
 
-    /** What the model gets when a handler failed unexpectedly (the exception is reported, not shown). */
-    private const string TOOL_FAILED = 'The function failed. Answer without its data.';
-
     private const int JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR;
 
     private const string LOG = '[AI] AIHelper';
@@ -102,6 +94,12 @@ readonly class AiHelperService
         private ?string $url,
         #[\SensitiveParameter] private ?string $token,
     ) {}
+
+    /** The same client for another AIHelper project of this application: its own token, prompt and limits. */
+    public function withToken(#[\SensitiveParameter] ?string $token): self
+    {
+        return new self($this->url, $token);
+    }
 
     /** Whether the token is set and the URL is https (http only for this machine). */
     public function configured(): bool
@@ -118,39 +116,28 @@ readonly class AiHelperService
     }
 
     /**
-     * A question. The answer comes whole: its text and the calls of functions without a handler; functions
-     * with a handler (Tool::using) are run here and the conversation goes on by itself.
+     * A question. The answer comes whole: the model's text and the calls of your functions it asked for.
      *
      * @param  string|int|array<string, scalar|null>  $user  the asking user: an internal id, or `['id' => …, 'name' => …]` with any fields the prompt uses
-     * @param  array<string, scalar|null>  $context  values of the prompt (`{{context.page}}`); the text to check goes in `$message`, never here
-     * @param  iterable<Tool|array<array-key, mixed>>  $tools  functions the model may call: Tool or a declaration as AIHelper takes it
+     * @param  array<string, scalar|null>  $context  values of the prompt (`{{context.page}}`); the text to answer goes in `$message`
+     * @param  iterable<array<array-key, mixed>|string>  $tools  your functions: declarations as AIHelper takes them, or paths to JSON files of them
      * @param  string|null  $conversation  the UUID of a conversation to go on; null starts a new one
      * @param  array<string, string|null>  $labels  labels of your interface in the user's language (`{{label.all.settings}}`)
      * @param  bool  $wait  wait out limits and overloads, up to 3 minutes (queues, cron); a page had better get the error at once
-     * @param  (Closure(string): void)|null  $onText  each piece of the text as it comes, to stream it on
      *
      * @throws AiHelperException any failure, by its class
-     * @throws InvalidArgumentException a mistake in the call: the user id, the conversation, the tools
+     * @throws InvalidArgumentException a mistake in the call: the user id, the conversation, a tool file
      */
-    public function ask(
-        string $message,
-        string|int|array $user,
-        array $context = [],
-        iterable $tools = [],
-        ?string $conversation = null,
-        array $labels = [],
-        bool $wait = false,
-        ?Closure $onText = null,
-    ): AiAnswer {
+    public function ask(string $message, string|int|array $user, array $context = [], iterable $tools = [], ?string $conversation = null, array $labels = [], bool $wait = false): AiAnswer
+    {
         $this->assertConfigured();
         $conversation ??= (string) Str::uuid();
         if (! Str::isUuid($conversation)) {
             throw new InvalidArgumentException('The conversation must be a UUID.');
         }
         $user = $this->user($user);
-        $tools = $this->tools($tools);
-        if (! Limits::fitsMessage($message)) {
-            throw new AiHelperInvalidRequestException(['message' => ['The message must be 1-'.Limits::MAX_MESSAGE.' characters.']]);
+        if (trim($message) === '' || mb_strlen($message) > self::MAX_MESSAGE) {
+            throw new AiHelperInvalidRequestException(['message' => ['The message must be 1-'.self::MAX_MESSAGE.' characters.']]);
         }
 
         $body = array_filter([
@@ -159,10 +146,10 @@ readonly class AiHelperService
             'user' => $user,
             'context' => $context,
             'labels' => $labels,
-            'tools' => array_map(fn (Tool $tool) => $tool->toArray(), $tools),
+            'tools' => $this->tools($tools),
         ], fn (mixed $value) => $value !== []);
 
-        return $this->converse($body, $conversation, $user['id'], $tools, $wait, $onText);
+        return $this->send($body, $conversation, $user['id'], $wait);
     }
 
     /**
@@ -173,82 +160,50 @@ readonly class AiHelperService
      *
      * @throws AiHelperException any failure, by its class
      */
-    public function reply(AiAnswer $answer, array $results, bool $wait = false, ?Closure $onText = null): AiAnswer
+    public function reply(AiAnswer $answer, array $results, bool $wait = false): AiAnswer
     {
         $this->assertConfigured();
-        if (! $answer->hasCalls()) {
+        if ($answer->calls === []) {
             throw new AiHelperNoPendingCallsException;
         }
 
-        $waiting = [];
+        $names = [];
         foreach ($answer->calls as $call) {
-            $waiting[$call->id] = $call->name;
+            $names[$call->id] = $call->name;
         }
         $given = [];
         foreach ($results as $key => $result) {
-            $id = isset($waiting[$key]) ? (string) $key : $this->callOf($waiting, (string) $key);
+            $key = (string) $key;
+            $byName = array_keys($names, $key, true);
+            $id = isset($names[$key]) ? $key : (count($byName) === 1 ? $byName[0] : null);
             if ($id === null || array_key_exists($id, $given)) {
                 throw new AiHelperToolResultsMismatchException;
             }
             $given[$id] = $result;
         }
-        if (count($given) !== count($waiting)) {
+        if (count($given) !== count($names)) {
             throw new AiHelperToolResultsMismatchException;
         }
 
-        return $this->converse($this->results($answer->conversation, $answer->userId, $answer->handled() + $given), $answer->conversation, $answer->userId, $answer->tools(), $wait, $onText);
-    }
-
-    /**
-     * Turns of the conversation until the model answers or waits for a function without a handler.
-     *
-     * @param  array<string, mixed>  $body
-     * @param  list<Tool>  $tools
-     */
-    private function converse(array $body, string $conversation, string $userId, array $tools, bool $wait, ?Closure $onText): AiAnswer
-    {
-        $handlers = [];
-        foreach ($tools as $tool) {
-            if ($tool->handler !== null) {
-                $handlers[$tool->name] = $tool->handler;
-            }
-        }
-
-        $text = '';
-        for ($turn = 1; ; $turn++) {
-            ['text' => $piece, 'calls' => $calls] = $this->send($body, $conversation, $wait, $onText);
-            $text .= $piece;
-
-            $handled = [];
-            $waiting = [];
-            foreach ($calls as $call) {
-                if (isset($handlers[$call->name]) && $turn < self::MAX_TURNS) {
-                    $handled[$call->id] = $this->run($handlers[$call->name], $call);
-                } else {
-                    $waiting[] = $call;
-                }
-            }
-            if ($calls === [] || $waiting !== []) {
-                return new AiAnswer($conversation, $userId, $text, $waiting, $handled, $tools);
-            }
-
-            $body = $this->results($conversation, $userId, $handled);
-        }
+        return $this->send([
+            'conversation' => $answer->conversation,
+            'user' => ['id' => $answer->userId],
+            'tool_results' => array_map(fn (string $id) => ['id' => $id, 'result' => $given[$id]], array_keys($names)),
+        ], $answer->conversation, $answer->userId, $wait);
     }
 
     /**
      * One turn: the request, with its retries.
      *
      * @param  array<string, mixed>  $body
-     * @return array{text: string, calls: list<AiToolCall>}
      */
-    private function send(array $body, string $conversation, bool $wait, ?Closure $onText): array
+    private function send(array $body, string $conversation, string $userId, bool $wait): AiAnswer
     {
         $payload = json_encode($body, self::JSON);
         if ($payload === false) {
             throw new InvalidArgumentException('The request cannot be encoded as JSON: '.json_last_error_msg());
         }
-        if (strlen($payload) > Limits::MAX_BODY) {
+        if (strlen($payload) > self::MAX_BODY) {
             throw new AiHelperRequestTooLargeException;
         }
         $question = isset($body['message']);
@@ -258,21 +213,16 @@ readonly class AiHelperService
         while (true) {
             $attempt++;
             $started = hrtime(true);
-            $emit = $onText === null ? null : new TextCallback($onText);
+            $outcome = $this->attempt($payload);
 
-            $outcome = $this->attempt($payload, $emit);
-            if ($emit?->error !== null) {
-                throw $emit->error;
-            }
-            if (isset($outcome['turn'])) {
-                Log::info(self::LOG.' answered', ['conversation' => $conversation, 'attempt' => $attempt, 'calls' => count($outcome['turn']['calls']), 'ms' => intdiv(hrtime(true) - $started, 1_000_000)]);
+            if ($outcome instanceof AiAnswer) {
+                Log::info(self::LOG.' answered', ['conversation' => $conversation, 'attempt' => $attempt, 'calls' => count($outcome->calls), 'ms' => intdiv(hrtime(true) - $started, 1_000_000)]);
 
-                return $outcome['turn'];
+                return new AiAnswer($conversation, $userId, $outcome->text, $outcome->calls);
             }
 
             ['failure' => $failure, 'retryable' => $retryable, 'status' => $status, 'answered' => $answered] = $outcome;
-            // A broken answer may already be kept by AIHelper: only a question with nothing shown is asked again.
-            $again = $retryable && (! $answered || ($question && $emit?->called !== true));
+            $again = $retryable && (! $answered || $question);
             $context = ['conversation' => $conversation, 'status' => $status, 'reason' => class_basename($failure), 'attempt' => $attempt];
 
             if ($again && $this->waitable($failure)) {
@@ -297,18 +247,20 @@ readonly class AiHelperService
     }
 
     /**
-     * One request and its answer, or why there is none.
+     * One request and its answer (without the conversation, set by send()), or why there is none.
      *
-     * @return array{turn: array{text: string, calls: list<AiToolCall>}}|array{failure: AiHelperException, retryable: bool, status: int|null, answered: bool}
+     * @return AiAnswer|array{failure: AiHelperException, retryable: bool, status: int|null, answered: bool}
      */
-    private function attempt(string $payload, ?TextCallback $emit): array
+    private function attempt(string $payload): AiAnswer|array
     {
-        $deadline = hrtime(true) + self::TIMEOUT * 1_000_000_000;
         try {
-            $response = $this->client($emit !== null)->withBody($payload, 'application/json')->post(self::PATH);
+            $response = $this->client()->withBody($payload, 'application/json')->post(self::PATH);
         } catch (ConnectionException $e) {
             // Sent again only when it never left: a timed out question may be answered and kept already.
-            return ['failure' => new AiHelperUnavailableException, 'retryable' => $this->notSent($e), 'status' => null, 'answered' => false];
+            $previous = $e->getPrevious();
+            $notSent = $previous instanceof ConnectException && preg_match(self::SENT_FAILURES, $previous->getMessage()) !== 1;
+
+            return ['failure' => new AiHelperUnavailableException, 'retryable' => $notSent, 'status' => null, 'answered' => false];
         }
 
         $status = $response->status();
@@ -316,7 +268,6 @@ readonly class AiHelperService
             $error = $response->json();
             $error = is_array($error) ? $error : [];
             $failure = $this->failure($error['code'] ?? null, $status, $error['errors'] ?? null);
-
             // AIHelper's own `retryable` can only hold a retry back. Without one (nginx, a proxy) a 5xx is
             // an outage worth another try, a redirect or a 4xx is not.
             $flag = $error['retryable'] ?? ($status >= Status::HTTP_INTERNAL_SERVER_ERROR || $status === Status::HTTP_TOO_MANY_REQUESTS);
@@ -324,121 +275,50 @@ readonly class AiHelperService
             return ['failure' => $failure, 'retryable' => $failure->retryable() && $flag !== false, 'status' => $status, 'answered' => false];
         }
 
-        try {
-            return $this->events($this->chunks($response, $emit !== null, $deadline), $emit);
-        } catch (Throwable) {
-            // Cut off, undocumented or broken while read (a reset). Past the deadline it is not asked again:
-            // AIHelper itself gives up long before.
-            return ['failure' => new AiHelperUnavailableException, 'retryable' => hrtime(true) < $deadline, 'status' => $status, 'answered' => true];
-        }
-    }
-
-    /**
-     * The events of the answer, line by line: the text, then the last event.
-     *
-     * @param  iterable<string>  $chunks
-     * @return array{turn: array{text: string, calls: list<AiToolCall>}}|array{failure: AiHelperException, retryable: bool, status: int, answered: bool}
-     *
-     * @throws AiHelperUnavailableException the answer broke off or is not the documented one
-     */
-    private function events(iterable $chunks, ?TextCallback $emit): array
-    {
         $text = '';
-        $buffer = '';
-        foreach ($chunks as $chunk) {
-            $buffer .= $chunk;
-            while (($end = strpos($buffer, "\n")) !== false) {
-                $line = substr($buffer, 0, $end);
-                $buffer = substr($buffer, $end + 1);
-                $last = $this->event($line, $text, $emit);
-                if ($last !== null) {
-                    return $last;
-                }
+        foreach (explode("\n", $response->body()) as $line) {
+            try {
+                $event = json_decode($line, true, 64, JSON_THROW_ON_ERROR);
+            } catch (JsonException) {
+                continue;
             }
-            if (strlen($buffer) > self::MAX_EVENT) {
-                throw new AiHelperUnavailableException;
+            if (! is_array($event)) {
+                continue;
+            }
+            switch ($event['type'] ?? null) {
+                case self::EVENT_TEXT:
+                    $text .= is_string($event['text'] ?? null) ? $event['text'] : '';
+                    break;
+                case self::EVENT_DONE:
+                    return new AiAnswer('', '', $text);
+                case self::EVENT_TOOL_CALLS:
+                    $calls = $this->calls($event['calls'] ?? null);
+
+                    return $calls === null
+                        ? ['failure' => new AiHelperUnavailableException, 'retryable' => true, 'status' => $status, 'answered' => true]
+                        : new AiAnswer('', '', $text, $calls);
+                case self::EVENT_ERROR:
+                    $failure = $this->failure($event['code'] ?? null, null, null);
+
+                    return ['failure' => $failure, 'retryable' => $failure->retryable() && ($event['retryable'] ?? true) !== false, 'status' => $status, 'answered' => true];
+                default:
+                    // An event of a newer AIHelper, or none: skipped.
             }
         }
-        $last = $this->event($buffer, $text, $emit);
 
-        // No last event: the stream was cut off.
-        return $last ?? throw new AiHelperUnavailableException;
+        // No last event: the answer was cut off.
+        return ['failure' => new AiHelperUnavailableException, 'retryable' => true, 'status' => $status, 'answered' => true];
     }
 
     /**
-     * One event: a piece of text is added (null is returned), the last event ends the answer.
+     * The calls of a `tool_calls` event, or null when it is not the documented one.
      *
-     * @return array{turn: array{text: string, calls: list<AiToolCall>}}|array{failure: AiHelperException, retryable: bool, status: int, answered: bool}|null
+     * @return list<AiToolCall>|null
      */
-    private function event(string $line, string &$text, ?TextCallback $emit): ?array
+    private function calls(mixed $calls): ?array
     {
-        $event = json_decode($line, true);
-        if (! is_array($event)) {
+        if (! is_array($calls) || ! array_is_list($calls) || $calls === [] || count($calls) > self::MAX_CALLS) {
             return null;
-        }
-
-        switch ($event['type'] ?? null) {
-            case self::EVENT_TEXT:
-                $piece = $event['text'] ?? null;
-                if (is_string($piece) && $piece !== '') {
-                    $text .= $piece;
-                    if ($emit !== null) {
-                        $emit($piece);
-                    }
-                }
-
-                return null;
-            case self::EVENT_DONE:
-                return ['turn' => ['text' => $text, 'calls' => []]];
-            case self::EVENT_TOOL_CALLS:
-                return ['turn' => ['text' => $text, 'calls' => $this->calls($event['calls'] ?? null)]];
-            case self::EVENT_ERROR:
-                $failure = $this->failure($event['code'] ?? null, null, null);
-
-                return ['failure' => $failure, 'retryable' => $failure->retryable() && ($event['retryable'] ?? true) !== false, 'status' => Status::HTTP_OK, 'answered' => true];
-            default:
-                // An event of a newer AIHelper: skipped.
-                return null;
-        }
-    }
-
-    /**
-     * The pieces of the body: as they come when the text is streamed on, else the whole body at once.
-     *
-     * @return Generator<int, string>
-     */
-    private function chunks(Response $response, bool $streamed, int $deadline): Generator
-    {
-        if (! $streamed) {
-            yield $response->body();
-
-            return;
-        }
-
-        $body = $response->toPsrResponse()->getBody();
-        while (! $body->eof()) {
-            if (hrtime(true) > $deadline) {
-                throw new AiHelperUnavailableException;
-            }
-            $chunk = $body->read(self::CHUNK);
-            if ($chunk === '' && $body->getMetadata('timed_out') === true) {
-                throw new AiHelperUnavailableException;
-            }
-            yield $chunk;
-        }
-    }
-
-    /**
-     * The calls of a `tool_calls` event.
-     *
-     * @return list<AiToolCall>
-     *
-     * @throws AiHelperUnavailableException not the documented event
-     */
-    private function calls(mixed $calls): array
-    {
-        if (! is_array($calls) || ! array_is_list($calls) || $calls === [] || count($calls) > Limits::MAX_CALLS) {
-            throw new AiHelperUnavailableException;
         }
 
         $parsed = [];
@@ -447,7 +327,7 @@ readonly class AiHelperService
             $name = is_array($call) ? $call['name'] ?? null : null;
             $args = is_array($call) ? $call['args'] ?? [] : null;
             if (! is_string($id) || $id === '' || ! is_string($name) || ! is_array($args) || ($args !== [] && array_is_list($args))) {
-                throw new AiHelperUnavailableException;
+                return null;
             }
             /** @var array<string, mixed> $args */
             $parsed[] = new AiToolCall($id, $name, $args);
@@ -507,59 +387,6 @@ readonly class AiHelperService
         return $clean;
     }
 
-    /** Whether the request never reached AIHelper: the host could not be resolved or connected to. */
-    private function notSent(ConnectionException $e): bool
-    {
-        $previous = $e->getPrevious();
-
-        return $previous instanceof ConnectException && preg_match(self::SENT_FAILURES, $previous->getMessage()) !== 1;
-    }
-
-    /**
-     * The request carrying the results of a turn's calls.
-     *
-     * @param  array<string, mixed>  $results  by call id
-     * @return array<string, mixed>
-     */
-    private function results(string $conversation, string $userId, array $results): array
-    {
-        return [
-            'conversation' => $conversation,
-            'user' => ['id' => $userId],
-            'tool_results' => array_map(fn (string $id, mixed $result) => ['id' => $id, 'result' => $result], array_keys($results), array_values($results)),
-        ];
-    }
-
-    /**
-     * The result of a call by its handler: what it returns, or why there is none.
-     *
-     * @param  Closure(array<string, mixed>, AiToolCall): mixed  $handler
-     */
-    private function run(Closure $handler, AiToolCall $call): mixed
-    {
-        try {
-            return $handler($call->args, $call);
-        } catch (ToolRefusedException $e) {
-            return ['error' => $e->getMessage()];
-        } catch (Throwable $e) {
-            Exceptions::report($e);
-
-            return ['error' => self::TOOL_FAILED];
-        }
-    }
-
-    /**
-     * The id of the only waiting call of the function.
-     *
-     * @param  array<string, string>  $waiting  names by call id
-     */
-    private function callOf(array $waiting, string $name): ?string
-    {
-        $ids = array_keys($waiting, $name, true);
-
-        return count($ids) === 1 ? $ids[0] : null;
-    }
-
     /**
      * @param  string|int|array<string, scalar|null>  $user
      * @return array{id: string}&array<string, scalar|null>
@@ -568,7 +395,7 @@ readonly class AiHelperService
     {
         $user = is_array($user) ? $user : ['id' => $user];
         $id = $user['id'] ?? null;
-        if ((! is_string($id) && ! is_int($id)) || preg_match(Limits::USER_ID, (string) $id) !== 1) {
+        if ((! is_string($id) && ! is_int($id)) || preg_match(self::USER_ID, (string) $id) !== 1) {
             throw new InvalidArgumentException("The user id must be 1-64 latin letters, digits, '.', '_', ':' or '-': an internal id, never an email or a phone.");
         }
 
@@ -576,24 +403,26 @@ readonly class AiHelperService
     }
 
     /**
-     * @param  iterable<Tool|array<array-key, mixed>>  $tools
-     * @return list<Tool>
+     * Declarations as AIHelper takes them; a string is the path to a JSON file of one.
+     *
+     * @param  iterable<array<array-key, mixed>|string>  $tools
+     * @return list<array<array-key, mixed>>
      */
     private function tools(iterable $tools): array
     {
         $list = [];
         foreach ($tools as $tool) {
-            $tool = Tool::from($tool);
-            if (isset($list[$tool->name])) {
-                throw new InvalidArgumentException("Tool `$tool->name` is given twice.");
+            if (is_string($tool)) {
+                $json = is_file($tool) && is_readable($tool) ? file_get_contents($tool) : false;
+                $tool = is_string($json) ? json_decode($json, true) : null;
+                if (! is_array($tool) || array_is_list($tool)) {
+                    throw new InvalidArgumentException('A tool file must be readable and hold one JSON object.');
+                }
             }
-            $list[$tool->name] = $tool;
-        }
-        if (count($list) > Limits::MAX_TOOLS) {
-            throw new InvalidArgumentException('At most '.Limits::MAX_TOOLS.' tools per question.');
+            $list[] = $tool;
         }
 
-        return array_values($list);
+        return $list;
     }
 
     private function assertConfigured(): void
@@ -614,7 +443,7 @@ readonly class AiHelperService
         return $scheme === 'https' || ($scheme === 'http' && in_array(strtolower(trim($parts['host'], '[]')), self::LOCAL_HOSTS, true));
     }
 
-    private function client(bool $streamed): PendingRequest
+    private function client(): PendingRequest
     {
         return Http::baseUrl(rtrim((string) $this->url, '/'))
             ->withToken((string) $this->token)
@@ -624,8 +453,7 @@ readonly class AiHelperService
             // A redirect would turn the POST into a GET or carry the token to another host.
             ->withoutRedirecting()
             ->connectTimeout(self::CONNECT_TIMEOUT)
-            ->timeout(self::TIMEOUT)
-            ->withOptions($streamed ? ['stream' => true, 'read_timeout' => self::TIMEOUT] : []);
+            ->timeout(self::TIMEOUT);
     }
 
     /** @return array<string, mixed> the token stays out of dumps */

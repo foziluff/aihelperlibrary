@@ -4,6 +4,7 @@ namespace Foziluff\AiHelper\Tests;
 
 use Foziluff\AiHelper\AiHelperServiceProvider;
 use Foziluff\AiHelper\Facades\AiHelper;
+use GuzzleHttp\Promise\PromiseInterface;
 use Illuminate\Log\Logger;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -72,6 +73,48 @@ abstract class TestCase extends Orchestra
         $handler = $monolog instanceof Monolog ? $monolog->getHandlers()[0] ?? null : null;
 
         return $handler instanceof TestHandler ? (string) json_encode(array_map(fn (LogRecord $record) => $record->toArray(), $handler->getRecords())) : '';
+    }
+
+    /**
+     * An NDJSON answer of AIHelper: one event per line.
+     *
+     * @param  array<string, mixed>  ...$events
+     */
+    protected static function events(array ...$events): PromiseInterface
+    {
+        return Http::response(implode('', array_map(fn (array $event) => json_encode($event, JSON_UNESCAPED_UNICODE)."\n", $events)), 200, ['Content-Type' => 'application/x-ndjson']);
+    }
+
+    /** A text answer, in pieces. */
+    protected static function text(string ...$pieces): PromiseInterface
+    {
+        return self::events(...[...array_map(fn (string $piece) => ['type' => 'text', 'text' => $piece], array_values($pieces)), ['type' => 'done']]);
+    }
+
+    /**
+     * The model calls functions: `[name, args, id]` each.
+     *
+     * @param  array{0: string, 1?: array<string, mixed>, 2?: string}  ...$calls
+     */
+    protected static function calls(array ...$calls): PromiseInterface
+    {
+        return self::events(['type' => 'tool_calls', 'calls' => array_map(fn (array $call, int $n) => [
+            'id' => $call[2] ?? 'call_1_'.($n + 1),
+            'name' => $call[0],
+            'args' => (object) ($call[1] ?? []),
+        ], array_values($calls), array_keys(array_values($calls)))]);
+    }
+
+    /** An error before the answer, as AIHelper sends it. */
+    protected static function error(string $code, int $status, bool $retryable = false): PromiseInterface
+    {
+        return Http::response(['code' => $code, 'message' => 'Localized text', 'retryable' => $retryable], $status);
+    }
+
+    /** An answer broken off by an `error` event, after some text. */
+    protected static function brokenOff(string $code, bool $retryable, string $text = ''): PromiseInterface
+    {
+        return self::events(...[...($text === '' ? [] : [['type' => 'text', 'text' => $text]]), ['type' => 'error', 'code' => $code, 'message' => 'Localized text', 'retryable' => $retryable]]);
     }
 
     protected function verdictFile(): string
