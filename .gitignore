@@ -1,0 +1,6 @@
+/vendor
+/.fleet
+/.idea
+/.vscode
+/.zed
+/.phpunit.cache
